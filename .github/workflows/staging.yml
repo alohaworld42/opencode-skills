@@ -29,7 +29,11 @@ jobs:
         if: hashFiles('**/package.json') != ''
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
+
+      - name: Bun einrichten (falls ein Projekt bun nutzt)
+        if: hashFiles('**/package.json') != ''
+        uses: oven-sh/setup-bun@v2
 
       - name: Python einrichten
         if: hashFiles('**/*.py') != ''
@@ -42,21 +46,49 @@ jobs:
         shell: bash
         run: |
           set -e
-          # alle package.json ausser node_modules, max. 3 Ebenen tief
-          for pj in $(find . -maxdepth 3 -name package.json -not -path '*/node_modules/*' | sort); do
-            dir=$(dirname "$pj")
+          corepack enable >/dev/null 2>&1 || true
+          # Projektordner finden (max. 3 Ebenen). Ordner innerhalb eines
+          # Workspaces (Monorepo) werden über dessen Wurzel mitgebaut.
+          mapfile -t roots < <(python3 - <<'PY'
+          import json, os
+          dirs = []
+          for base, subs, files in os.walk("."):
+              subs[:] = [s for s in subs if s not in ("node_modules", ".git")]
+              if base.count(os.sep) > 3: subs[:] = []; continue
+              if "package.json" in files: dirs.append(os.path.normpath(base))
+          def ws(d):
+              if os.path.exists(os.path.join(d, "pnpm-workspace.yaml")): return True
+              try: return bool(json.load(open(os.path.join(d, "package.json"))).get("workspaces"))
+              except Exception: return False
+          wsr = [d for d in dirs if ws(d)]
+          for d in sorted(dirs):
+              if any(d != w and (w == "." or d.startswith(w + os.sep)) for w in wsr): continue
+              print(d)
+          PY
+          )
+          for dir in "${roots[@]}"; do
             echo "::group::Node-Projekt $dir"
-            cd "$dir"
-            if [ -f package-lock.json ]; then npm ci --no-audit --no-fund || npm install --no-audit --no-fund
-            elif [ -f pnpm-lock.yaml ]; then npx --yes pnpm@9 install --frozen-lockfile
-            elif [ -f yarn.lock ]; then npx --yes yarn@1 install --frozen-lockfile
-            else npm install --no-audit --no-fund; fi
+            cd "$GITHUB_WORKSPACE/$dir"
+            pmf=$(node -e "console.log((require('./package.json').packageManager||'').split('@')[0])")
+            if [ -f bun.lock ] || [ -f bun.lockb ] || [ "$pmf" = bun ]; then PM=bun; bun install
+            elif [ -f pnpm-lock.yaml ] || [ -f pnpm-workspace.yaml ] || [ "$pmf" = pnpm ]; then
+              if [ "$pmf" = pnpm ]; then PM=pnpm; else PM="npx --yes pnpm@10"; fi
+              $PM install --frozen-lockfile || $PM install
+            elif [ -f yarn.lock ] || [ "$pmf" = yarn ]; then
+              if [ "$pmf" = yarn ]; then PM=yarn; else PM="npx --yes yarn@1"; fi
+              $PM install --frozen-lockfile || $PM install
+            else PM=npm; npm ci --no-audit --no-fund || npm install --no-audit --no-fund; fi
             # Skripte nur ausführen, wenn sie echt sind (nicht der npm-Platzhalter)
             has() { node -e "const s=(require('./package.json').scripts||{})['$1']||''; process.exit(s && !/no test specified/.test(s) ? 0 : 1)"; }
-            if has build; then npm run build; fi
-            if has test; then CI=true npm test; fi
-            if has lint; then npm run lint || echo "::warning::Lint in $dir meldet Fehler (blockiert nicht)"; fi
-            cd "$GITHUB_WORKSPACE"
+            if has build; then $PM run build; fi
+            if has test; then
+              if ! CI=true $PM run test 2>&1 | tee /tmp/test.log; then
+                if grep -qiE 'no test files found|no tests found|no test suites found' /tmp/test.log; then
+                  echo "::warning::$dir hat noch keine Tests"
+                else exit 1; fi
+              fi
+            fi
+            if has lint; then $PM run lint || echo "::warning::Lint in $dir meldet Fehler (blockiert nicht)"; fi
             echo "::endgroup::"
           done
 
@@ -67,10 +99,15 @@ jobs:
           set -e
           python -m compileall -q -x '(node_modules|\.venv|venv|site-packages)' .
           if ls tests test 2>/dev/null | grep -q . || find . -maxdepth 3 -name 'test_*.py' -not -path '*/node_modules/*' | grep -q .; then
-            [ -f requirements.txt ] && pip install -r requirements.txt || true
-            [ -f pyproject.toml ] && pip install -e . || true
-            pip install pytest
-            python -m pytest -q
+            for f in $(find . -maxdepth 2 -name 'requirements*.txt' -not -path '*/node_modules/*'); do
+              pip install -q -r "$f" || echo "::warning::$f liess sich nicht ganz installieren"
+            done
+            if [ -f pyproject.toml ]; then pip install -q -e ".[dev,test]" 2>/dev/null || pip install -q -e . || true; fi
+            if grep -rqs --include='*.py' ffmpeg .; then sudo apt-get install -y -qq ffmpeg >/dev/null 2>&1 || true; fi
+            pip install -q pytest
+            set +e; python -m pytest -q; rc=$?; set -e
+            if [ $rc -eq 5 ]; then echo "Keine Tests gefunden."; rc=0; fi
+            exit $rc
           fi
 
       - name: Seiten laden (Startseite muss erreichbar sein)
