@@ -1,0 +1,135 @@
+# Staging-Prüfung: Alles landet zuerst auf dem Branch "staging".
+# Diese Action baut und testet dort. Nur wenn alles grün ist,
+# übernimmt sie staging automatisch in den Haupt-Branch (main/master).
+# Regel für Claude-Sessions: siehe CLAUDE.md, Abschnitt "Staging-Regel".
+name: Staging-Prüfung
+
+on:
+  push:
+    branches: [staging]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: staging-pruefung
+  cancel-in-progress: false
+
+jobs:
+  pruefen:
+    name: Bauen und testen
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Node einrichten
+        if: hashFiles('**/package.json') != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Python einrichten
+        if: hashFiles('**/*.py') != ''
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Node-Projekte bauen und testen
+        if: hashFiles('**/package.json') != ''
+        shell: bash
+        run: |
+          set -e
+          # alle package.json ausser node_modules, max. 3 Ebenen tief
+          for pj in $(find . -maxdepth 3 -name package.json -not -path '*/node_modules/*' | sort); do
+            dir=$(dirname "$pj")
+            echo "::group::Node-Projekt $dir"
+            cd "$dir"
+            if [ -f package-lock.json ]; then npm ci --no-audit --no-fund || npm install --no-audit --no-fund
+            elif [ -f pnpm-lock.yaml ]; then npx --yes pnpm@9 install --frozen-lockfile
+            elif [ -f yarn.lock ]; then npx --yes yarn@1 install --frozen-lockfile
+            else npm install --no-audit --no-fund; fi
+            # Skripte nur ausführen, wenn sie echt sind (nicht der npm-Platzhalter)
+            has() { node -e "const s=(require('./package.json').scripts||{})['$1']||''; process.exit(s && !/no test specified/.test(s) ? 0 : 1)"; }
+            if has build; then npm run build; fi
+            if has test; then CI=true npm test; fi
+            if has lint; then npm run lint || echo "::warning::Lint in $dir meldet Fehler (blockiert nicht)"; fi
+            cd "$GITHUB_WORKSPACE"
+            echo "::endgroup::"
+          done
+
+      - name: Python prüfen (Syntax und Tests)
+        if: hashFiles('**/*.py') != ''
+        shell: bash
+        run: |
+          set -e
+          python -m compileall -q -x '(node_modules|\.venv|venv|site-packages)' .
+          if ls tests test 2>/dev/null | grep -q . || find . -maxdepth 3 -name 'test_*.py' -not -path '*/node_modules/*' | grep -q .; then
+            [ -f requirements.txt ] && pip install -r requirements.txt || true
+            [ -f pyproject.toml ] && pip install -e . || true
+            pip install pytest
+            python -m pytest -q
+          fi
+
+      - name: Seiten laden (Startseite muss erreichbar sein)
+        shell: bash
+        run: |
+          for d in dist build out public _site site .; do
+            if [ -f "$d/index.html" ]; then
+              echo "Prüfe Seiten aus $d"
+              (cd "$d" && python3 -m http.server 8765 >/dev/null 2>&1 &)
+              sleep 2
+              code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8765/index.html)
+              echo "Startseite: HTTP $code"
+              [ "$code" = "200" ] || { echo "::error::Startseite lädt nicht"; exit 1; }
+              # alle weiteren HTML-Seiten (max. 50) ebenfalls laden
+              fehler=0
+              mapfile -t seiten < <(cd "$d" && find . -maxdepth 3 -name '*.html' -not -path '*/node_modules/*' | head -50)
+              for f in "${seiten[@]}"; do
+                rel=${f#./}; c=$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:8765/$rel")
+                [ "$c" = "200" ] || { echo "::error::$rel lädt nicht ($c)"; fehler=1; }
+              done
+              exit $fehler
+            fi
+          done
+          echo "Keine Webseite gefunden, Schritt übersprungen."
+
+      - name: Eigene Prüfungen des Repos
+        if: hashFiles('scripts/staging-check.sh') != ''
+        run: bash scripts/staging-check.sh
+
+  uebernehmen:
+    name: Nach main übernehmen
+    needs: pruefen
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: staging in den Haupt-Branch übernehmen (nur vorwärts)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MAIN: ${{ github.event.repository.default_branch }}
+        run: |
+          set -e
+          git fetch origin "$MAIN"
+          if git merge-base --is-ancestor "origin/$MAIN" HEAD; then
+            if [ "$(git rev-parse origin/$MAIN)" = "$(git rev-parse HEAD)" ]; then
+              echo "$MAIN ist schon aktuell."; exit 0
+            fi
+            git push origin "HEAD:$MAIN"
+            echo "staging wurde nach $MAIN übernommen."
+            # Deploy-Workflows auf main anstossen (Pushes per Action lösen sie sonst nicht aus)
+            for f in .github/workflows/*.yml .github/workflows/*.yaml; do
+              [ -f "$f" ] || continue
+              case "$f" in *staging.yml) continue;; esac
+              if grep -q 'workflow_dispatch' "$f" && grep -q 'push:' "$f"; then
+                gh workflow run "$(basename "$f")" --ref "$MAIN" || true
+              fi
+            done
+          else
+            echo "::error::$MAIN enthält Änderungen, die in staging fehlen. Erst $MAIN in staging mergen, dann erneut pushen."
+            exit 1
+          fi
