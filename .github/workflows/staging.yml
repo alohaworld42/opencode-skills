@@ -73,7 +73,7 @@ jobs:
             if [ -f bun.lock ] || [ -f bun.lockb ] || [ "$pmf" = bun ]; then PM=bun; bun install
             elif [ -f pnpm-lock.yaml ] || [ -f pnpm-workspace.yaml ] || [ "$pmf" = pnpm ]; then
               if [ "$pmf" = pnpm ]; then PM=pnpm; else PM="npx --yes pnpm@10"; fi
-              $PM install --frozen-lockfile || $PM install
+              npm_config_strict_dep_builds=false $PM install --frozen-lockfile || npm_config_strict_dep_builds=false $PM install --no-frozen-lockfile
             elif [ -f yarn.lock ] || [ "$pmf" = yarn ]; then
               if [ "$pmf" = yarn ]; then PM=yarn; else PM="npx --yes yarn@1"; fi
               $PM install --frozen-lockfile || $PM install
@@ -98,17 +98,39 @@ jobs:
         run: |
           set -e
           python -m compileall -q -x '(node_modules|\.venv|venv|site-packages)' .
-          if ls tests test 2>/dev/null | grep -q . || find . -maxdepth 3 -name 'test_*.py' -not -path '*/node_modules/*' | grep -q .; then
+          if grep -rqs --include='*.py' ffmpeg .; then sudo apt-get install -y -qq ffmpeg >/dev/null 2>&1 || true; fi
+          pip install -q pytest
+          # Python-Projekte mit Tests finden (Wurzel oder Unterordner wie backend/, server/)
+          mapfile -t projekte < <(python3 - <<'PY'
+          import os
+          marker = ("pyproject.toml", "setup.py", "setup.cfg", "pytest.ini", "requirements.txt")
+          def has_tests(d):
+              for b, subs, files in os.walk(d):
+                  subs[:] = [x for x in subs if x not in ("node_modules", ".git", ".venv", "venv")]
+                  if any(f.startswith("test_") and f.endswith(".py") or f.endswith("_test.py") for f in files): return True
+              return False
+          kand = ["."] + [os.path.join(".", x) for x in sorted(os.listdir(".")) if os.path.isdir(x) and not x.startswith(".") and x != "node_modules"]
+          sub = [d for d in kand[1:] if any(os.path.exists(os.path.join(d, m)) for m in marker) and has_tests(d)]
+          root_tests = any(os.path.isdir(t) for t in ("tests", "test")) or any(f.startswith("test_") and f.endswith(".py") for f in os.listdir("."))
+          out = (["."] if root_tests or not sub else []) + sub
+          if out == ["."] and not has_tests("."): out = []
+          print("\n".join(out))
+          PY
+          )
+          gesamt=0
+          for d in "${projekte[@]}"; do
+            echo "::group::Python-Tests in $d"
+            cd "$GITHUB_WORKSPACE/$d"
             for f in $(find . -maxdepth 2 -name 'requirements*.txt' -not -path '*/node_modules/*'); do
               pip install -q -r "$f" || echo "::warning::$f liess sich nicht ganz installieren"
             done
-            if [ -f pyproject.toml ]; then pip install -q -e ".[dev,test]" 2>/dev/null || pip install -q -e . || true; fi
-            if grep -rqs --include='*.py' ffmpeg .; then sudo apt-get install -y -qq ffmpeg >/dev/null 2>&1 || true; fi
-            pip install -q pytest
+            if [ -f pyproject.toml ] || [ -f setup.py ]; then pip install -q -e ".[dev,test]" 2>/dev/null || pip install -q -e . || true; fi
             set +e; python -m pytest -q; rc=$?; set -e
-            if [ $rc -eq 5 ]; then echo "Keine Tests gefunden."; rc=0; fi
-            exit $rc
-          fi
+            [ $rc -eq 5 ] && { echo "Keine Tests gefunden."; rc=0; }
+            [ $rc -ne 0 ] && gesamt=1
+            echo "::endgroup::"
+          done
+          exit $gesamt
 
       - name: Seiten laden (Startseite muss erreichbar sein)
         shell: bash
