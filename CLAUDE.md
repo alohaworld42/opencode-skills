@@ -2,12 +2,11 @@
 
 ## Staging-Regel (gilt für JEDE Session, ohne Ausnahme)
 
-Jo prüft keine Pull Requests. Code geht nur über den Branch `staging` live.
+Jo prüft keine Pull Requests und will **keine Kosten**: keine GitHub Actions benutzen oder anlegen (Minuten kosten Geld). Geprüft wird lokal, ausgeliefert wird über 1blu bzw. die kostenlosen Hoster (z. B. Vercel), die direkt vom Branch bauen.
 
-1. Arbeiten auf einem eigenen Branch, selbst testen (Build, Tests, Seite ansehen).
-2. Dann in `staging` mergen und `staging` pushen. Nicht direkt auf main/master pushen, keine PRs zur Prüfung an Jo.
-3. Die GitHub Action **Staging-Prüfung** (`.github/workflows/staging.yml`) baut, testet und lädt die Seiten. Nur wenn alles grün ist, übernimmt sie `staging` automatisch in main/master.
-4. Ergebnis selbst nachsehen: `gh api "repos/{owner}/{repo}/actions/runs?branch=staging&per_page=1" --jq '.workflow_runs[0] | {status, conclusion, html_url}'`. Bei Rot selbst reparieren und erneut auf `staging` pushen.
-5. Meldet die Action, dass main weiter ist als staging: erst main in staging mergen, dann erneut pushen.
-6. Repo-eigene Zusatzprüfungen gehören in `scripts/staging-check.sh` (wird automatisch ausgeführt).
-7. An Jo nur melden, was live ist (mit Adresse), nicht was zu prüfen wäre.
+1. Auf einem eigenen Branch arbeiten. Prüfen: `bash scripts/staging-pruefen.sh` (baut, testet, lädt alle Seiten). Bei Rot selbst reparieren.
+2. Grün: in `staging` mergen und `staging` pushen. Ist main/master weiter als staging, erst `git merge origin/<main>` in staging.
+3. Auf `staging` erneut: `bash scripts/staging-pruefen.sh --uebernehmen`. Nur bei Grün schiebt das Skript `staging` nach main/master (nur vorwärts, nie Force-Push).
+4. Nie direkt auf main/master pushen, keine PRs zur Prüfung an Jo, keine Workflows unter `.github/workflows/` anstoßen oder neu anlegen.
+5. Repo-eigene Zusatzprüfungen gehören in `scripts/staging-check.sh` (das Prüfskript führt sie mit aus).
+6. An Jo nur melden, was live ist (mit Adresse), nicht was zu prüfen wäre.
